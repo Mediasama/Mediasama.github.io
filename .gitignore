@@ -1,0 +1,17 @@
+# Чувствительные данные
+.env
+
+# Локальная база данных
+notified_games.txt
+
+# Логи
+*.log
+
+# Кэш Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Виртуальное окружение
+venv/
+.venv/

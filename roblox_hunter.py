@@ -3,11 +3,16 @@ import time
 import json
 import os
 import logging
+import re
 from datetime import datetime
+from dotenv import load_dotenv
 
-# --- КОНСТАНТЫ АВТОРИЗАЦИИ ---
-BOT_TOKEN = "8955921905:AAEoovnPlqVap5RLkDLcC4gR-Q3YB96Lnao"
-CHAT_ID = "8593418538"
+# Загрузка переменных из .env файла
+load_dotenv()
+
+# --- КОНСТАНТЫ АВТОРИЗАЦИИ (Берутся из .env) ---
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+CHAT_ID = os.getenv("CHAT_ID")
 
 # --- НАСТРОЙКИ API И ФИЛЬТРОВ ---
 API_URL = "https://api.romonitorstats.com/v1/trending/games"
@@ -20,11 +25,11 @@ MAX_PLAYERS = 4000
 MIN_LIKE_RATIO = 90.0
 MIN_GROWTH_RATE = 2.0
 
-# Маппинг ключей API (можно изменить, если формат API другой)
+# Маппинг ключей API
 KEY_PLACE_ID = "placeId"
 KEY_NAME = "name"
 KEY_PLAYERS_CURRENT = "playerCount"
-KEY_PLAYERS_24H = "playerCount24h"
+KEY_PLAYERS_24H = "playerCount24hAgo"
 KEY_LIKES = "likes"
 KEY_DISLIKES = "dislikes"
 
@@ -39,8 +44,19 @@ logger = logging.getLogger("RobloxHunter")
 # Путь к базе данных уведомленных игр
 DB_FILE = "notified_games.txt"
 
+def escape_markdown(text):
+    """Экранирует специальные символы Markdown V1."""
+    if not text:
+        return ""
+    # Для MarkdownV1 нужно экранировать _, *, [, `
+    return re.sub(r'([_*\[`])', r'\\\1', str(text))
+
 class RobloxHunter:
     def __init__(self):
+        if not BOT_TOKEN or not CHAT_ID:
+            logger.critical("[!!!] ОШИБКА: BOT_TOKEN или CHAT_ID не найдены в .env файле!")
+            # Не выходим сразу, чтобы можно было запустить тесты с моками
+            # Но в реальной работе это критично.
         self.notified_games = self._load_db()
 
     def _load_db(self):
@@ -65,6 +81,8 @@ class RobloxHunter:
 
     def send_telegram_message(self, text):
         """Отправляет сообщение в Telegram."""
+        if not BOT_TOKEN or not CHAT_ID:
+            return False
         url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
         payload = {
             "chat_id": CHAT_ID,
@@ -78,6 +96,8 @@ class RobloxHunter:
             return True
         except Exception as e:
             logger.error(f"[-] Ошибка отправки в Telegram: {e}")
+            if response is not None:
+                logger.error(f"[-] Ответ Telegram: {response.text}")
             return False
 
     def fetch_trending_games(self):
@@ -87,7 +107,6 @@ class RobloxHunter:
             response = requests.get(API_URL, timeout=15)
             response.raise_for_status()
             data = response.json()
-            # Предполагаем, что данные приходят в списке или в поле 'data'
             if isinstance(data, list):
                 return data
             elif isinstance(data, dict) and 'data' in data:
@@ -106,49 +125,46 @@ class RobloxHunter:
 
         for game in games:
             try:
-                place_id = str(game.get(KEY_PLACE_ID))
+                place_id = str(game.get(KEY_PLACE_ID) or "")
                 name = game.get(KEY_NAME, "Unknown")
 
-                # Проверка на дубликаты
-                if place_id in self.notified_games:
+                if not place_id or place_id in self.notified_games:
                     continue
 
-                # Извлечение данных для фильтров
-                current_players = int(game.get(KEY_PLAYERS_CURRENT, 0))
-                players_24h = int(game.get(KEY_PLAYERS_24H, 0))
-                likes = int(game.get(KEY_LIKES, 0))
-                dislikes = int(game.get(KEY_DISLIKES, 0))
+                # Безопасное приведение к int (защита от None)
+                current_players = int(game.get(KEY_PLAYERS_CURRENT) or 0)
+                players_24h = int(game.get(KEY_PLAYERS_24H) or 0)
+                likes = int(game.get(KEY_LIKES) or 0)
+                dislikes = int(game.get(KEY_DISLIKES) or 0)
 
-                # 1. Фильтр по онлайну (300 - 4000)
+                # 1. Фильтр по онлайну
                 if not (MIN_PLAYERS <= current_players <= MAX_PLAYERS):
                     continue
 
-                # 2. Фильтр по рейтингу (>90%)
+                # 2. Фильтр по рейтингу
                 total_votes = likes + dislikes
-                if total_votes > 0:
-                    like_ratio = (likes / total_votes) * 100
-                else:
-                    like_ratio = 0
+                like_ratio = (likes / total_votes * 100) if total_votes > 0 else 0
 
                 if like_ratio < MIN_LIKE_RATIO:
                     continue
 
-                # 3. Фильтр по росту (>2.0x)
+                # 3. Фильтр по росту
                 if players_24h > 0:
                     growth_rate = current_players / players_24h
                 else:
-                    # Если вчера был 0, а сегодня > 300, это огромный рост
                     growth_rate = float('inf') if current_players > 0 else 0
 
                 if growth_rate < MIN_GROWTH_RATE:
                     continue
 
-                # Если все проверки пройдены — отправляем уведомление
                 logger.info(f"[+] Найден самородок: {name} ({place_id})")
+
+                # Экранируем имя для Markdown
+                safe_name = escape_markdown(name)
 
                 msg = (
                     f"🔥 *Найден потенциальный хит!*\n"
-                    f"🎮 *Название:* {name}\n"
+                    f"🎮 *Название:* {safe_name}\n"
                     f"📈 *Текущий онлайн:* {current_players:,} игроков\n"
                     f"📊 *Скорость роста:* в {growth_rate:.1f} раз за сутки (было: {players_24h})\n"
                     f"👍 *Рейтинг игроков:* {like_ratio:.1f}% ({likes:,} лайков)\n"
@@ -158,7 +174,6 @@ class RobloxHunter:
 
                 if self.send_telegram_message(msg):
                     self._save_to_db(place_id)
-                    # Небольшая пауза между сообщениями, чтобы не спамить Telegram API
                     time.sleep(1)
 
             except Exception as e:
@@ -166,6 +181,10 @@ class RobloxHunter:
 
     def run(self):
         """Основной цикл работы скрипта."""
+        if not BOT_TOKEN or not CHAT_ID:
+             logger.critical("[!!!] Бот не может быть запущен без BOT_TOKEN и CHAT_ID в .env")
+             return
+
         logger.info("[+] Скрипт запущен")
         self.send_telegram_message("🤖 Бот-охотник за трендами Roblox успешно запущен в Termux!")
 
@@ -178,7 +197,7 @@ class RobloxHunter:
                 logger.info(f"[~] Проверка завершена. Сплю {CHECK_INTERVAL // 60} минут.")
                 time.sleep(CHECK_INTERVAL)
             else:
-                logger.error(f"[-] Сеть недоступна или ошибка API, повтор через {RETRY_INTERVAL // 60} минут.")
+                logger.error(f"[-] Сеть недоступна, повтор через {RETRY_INTERVAL // 60} минут.")
                 time.sleep(RETRY_INTERVAL)
 
 if __name__ == "__main__":
@@ -186,6 +205,6 @@ if __name__ == "__main__":
     try:
         hunter.run()
     except KeyboardInterrupt:
-        logger.info("[!] Скрипт остановлен пользователем.")
+        logger.info("[!] Скрипт остановлен.")
     except Exception as e:
         logger.critical(f"[!!!] Критическая ошибка: {e}")
